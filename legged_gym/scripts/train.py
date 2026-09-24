@@ -6,7 +6,7 @@ DOG_NAMES = [ "go2"]
 os.environ["DOG_NAMES"] = ",".join(DOG_NAMES)
 
 import isaacgym
-from legged_gym.scripts.train import *
+from legged_gym.scripts. import *
 
 CUDA_DEVICE_ID = 0
 

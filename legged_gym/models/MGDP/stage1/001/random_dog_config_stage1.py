@@ -6,6 +6,34 @@ import os
 class RandomCfgStage1(LeggedRobotBaseCfg):
     encoder_ppo_ref = None
 
+    class height_memory:
+        use = True
+
+        # Same grid convention as MGDP height map
+        x_min = -0.40
+        x_max = 1.30
+        y_min = -0.50
+        y_max = 0.50
+        resolution = 0.10
+
+        # Region that is considered "visible in front"
+        front_x_min = 0.20
+        front_x_max = 1.30
+
+        # Region that we want to estimate below/around the robot
+        below_x_min = -0.40
+        below_x_max = 0.40
+
+        # First version: ignore yaw, only use vx/vy
+        use_yaw = False
+
+        # Debug saving
+        debug = True
+        debug_env_id = 0
+        debug_save_interval = 20
+        debug_max_frames = 20 #adjust to set the number of frames to save for debugging
+        debug_dir = "height_memory_debug"
+
     class env(LeggedRobotBaseCfg.env):
         num_privileged_obs = 3 + 4 + 17 * 11
 

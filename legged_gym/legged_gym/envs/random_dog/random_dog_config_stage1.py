@@ -6,6 +6,43 @@ import os
 class RandomCfgStage1(LeggedRobotBaseCfg):
     encoder_ppo_ref = None
 
+    class height_memory:
+        use = True
+
+        # Same grid convention as MGDP height map
+        x_min = -0.40
+        x_max = 1.20
+        y_min = -0.50
+        y_max = 0.50
+        resolution = 0.10
+
+        # Region that is considered "visible in front"
+        front_x_min = 0.20 #0.50
+        front_x_max = 1.20 #1.20
+
+        # Region that we want to estimate below/around the robot
+        below_x_min = -0.40
+        below_x_max = 0.10
+
+        # First version: ignore yaw, only use vx/vy
+        use_yaw = True
+
+        # Debug saving
+        debug = True
+        debug_env_id = 0
+        debug_save_interval = 1
+        debug_max_frames = 200 #adjust to set the number of frames to save for debugging
+        debug_dir = "height_memory_debug"
+
+        # Debug visualization
+        # Synthetic terrain-map debugging
+        use_synthetic_height_map = False
+        synthetic_bump_height = 0.10
+        synthetic_bump_x_min = 0.80
+        synthetic_bump_x_max = 1.10
+        synthetic_bump_y_min = -0.30
+        synthetic_bump_y_max = 0.30
+
     class env(LeggedRobotBaseCfg.env):
         num_privileged_obs = 3 + 4 + 17 * 11
 
@@ -57,6 +94,50 @@ class RandomCfgStage1(LeggedRobotBaseCfg):
         load_world_model_policy_file = "{LEGGED_GYM_ROOT_DIR}" + '/models/MGDP/stage1/001'
 
     class terrain(LeggedRobotBaseCfg.terrain):
+        # Keep MGDP's terrain pipeline active, but use only one simple terrain type
+        mesh_type = 'mix'
+        measure_heights = True
+
+        terrain_dict = {
+            "slope down": 0.0,
+            "pyramid": 0.0,
+            "stairs down": 0.0,
+            "stairs up": 0.0,
+            "discrete obstacles": 1.0,
+            "hurdle": 0.0,
+            "gap": 0.0,
+            "ramp": 0.0,
+            "bream": 0.0,
+            "new stairs down": 0.0,
+            "pit": 0.0,
+        }
+
+        terrain_proportions = list(terrain_dict.values())
+
+        terrain_length = 8.
+        terrain_width = 8.
+
+        # Keep only one terrain patch to make debugging easier
+        num_rows = 1
+        num_cols = 1
+
+        edge_width_thresh = 0.05
+        simplify_grid = True
+
+        # Important:
+        # np.arange excludes the upper bound.
+        # This gives x = -0.40, -0.30, ..., 1.20 -> 17 points
+        x_min, x_max, x_step = -0.40, 1.30, 0.1
+        y_min, y_max, y_step = -0.50, 0.60, 0.1
+
+        measured_points_x = np.round(np.arange(x_min, x_max, x_step), 2)
+        measured_points_y = np.round(np.arange(y_min, y_max, y_step), 2)
+        print(measured_points_x, measured_points_y)
+
+        num_point_x = measured_points_x.shape[0]
+        num_point_y = measured_points_y.shape[0]
+    """
+    class terrain(LeggedRobotBaseCfg.terrain):
         mesh_type = 'mix'
         measure_heights = True
         terrain_dict = {
@@ -90,7 +171,7 @@ class RandomCfgStage1(LeggedRobotBaseCfg):
 
         num_point_x = measured_points_x.shape[0]
         num_point_y = measured_points_y.shape[0]
-
+    """
     class commands(LeggedRobotBaseCfg.commands):
         curriculum = True
         heading_command = True

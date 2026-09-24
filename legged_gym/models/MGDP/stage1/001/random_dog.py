@@ -525,22 +525,316 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
             # foot_cutoff = (min_foot_height < -0.1)
             # foot_cutoff &= base_id
             # self.reset_buf |= foot_cutoff
+    def _height_memory_enabled(self):
+        return hasattr(self.cfg, "height_memory") and self.cfg.height_memory.use
+
+
+    def _hm_x_index(self, x):
+        cfg = self.cfg.height_memory
+        return int(round((x - cfg.x_min) / cfg.resolution))
+
+
+    def _init_height_memory(self):
+        cfg = self.cfg.height_memory
+
+        self.hm_nx = int(round((cfg.x_max - cfg.x_min) / cfg.resolution)) + 1
+        self.hm_ny = int(round((cfg.y_max - cfg.y_min) / cfg.resolution)) + 1
+
+        self.height_memory = torch.zeros(
+            self.num_envs,
+            self.hm_nx,
+            self.hm_ny,
+            device=self.device,
+            dtype=torch.float,
+            requires_grad=False,
+        )
+
+        self.height_memory_valid = torch.zeros(
+            self.num_envs,
+            self.hm_nx,
+            self.hm_ny,
+            device=self.device,
+            dtype=torch.bool,
+            requires_grad=False,
+        )
+
+        # Accumulates sub-cell motion. Important because dx per timestep is usually
+        # much smaller than one grid cell.
+        self.height_memory_residual_xy = torch.zeros(
+            self.num_envs,
+            2,
+            device=self.device,
+            dtype=torch.float,
+            requires_grad=False,
+        )
+
+        self.hm_debug_frames = []
+        self.hm_debug_saved = False
+
+        if cfg.debug:
+            os.makedirs(cfg.debug_dir, exist_ok=True)
+
+    def _get_true_height_map_2d(self):
+            """
+            Converts MGDP's self.heights vector into [num_envs, nx, ny].
+
+            This is privileged simulator data.
+            We use it only for:
+            1. creating a fake front scan for the first test
+            2. comparing estimated below scan against true below scan
+                """
+            n_rows = getattr(self.cfg.terrain, "num_point_x", self.hm_nx)
+            n_cols = getattr(self.cfg.terrain, "num_point_y", self.hm_ny)
+
+            true_map = (self.heights / self.obs_scales.height_measurements).view(
+                self.num_envs,
+                n_rows,
+                n_cols,
+            )
+
+            true_map = torch.nan_to_num(
+                true_map,
+                nan=0.0,
+                posinf=1.0,
+                neginf=-1.0,
+            )
+
+            true_map = torch.clamp(true_map, -1.0, 1.0)
+
+            return true_map
+
+    def _get_front_scan_from_privileged_heights(self):
+            """
+            First debug version.
+
+            We pretend the robot can only see the front part of the terrain map.
+            Later, replace this function with a depth/Warp-to-height projection.
+            """
+            cfg = self.cfg.height_memory
+
+            true_map = self._get_true_height_map_2d()
+
+            ix0 = self._hm_x_index(cfg.front_x_min)
+            ix1 = self._hm_x_index(cfg.front_x_max) + 1
+
+            front_scan = true_map[:, ix0:ix1, :]
+
+            return front_scan
+    
+    def _shift_height_memory_using_velocity(self):
+            """
+            Shift the local terrain memory according to robot motion.
+
+            If the robot moves forward, the terrain should move backward
+            in the robot frame.
+            """
+            cfg = self.cfg.height_memory
+            res = cfg.resolution
+
+            # Robot-frame displacement during this timestep
+            dx = self.base_lin_vel[:, 0] * self.dt
+            dy = self.base_lin_vel[:, 1] * self.dt
+
+            # Accumulate because dx, dy are usually smaller than 0.1 m per timestep
+            self.height_memory_residual_xy[:, 0] += dx
+            self.height_memory_residual_xy[:, 1] += dy
+
+            # Convert accumulated displacement into integer grid-cell shifts
+            cell_shift = torch.trunc(self.height_memory_residual_xy / res).long()
+
+            # Remove the part already applied
+            self.height_memory_residual_xy -= cell_shift.float() * res
+
+            new_memory = torch.zeros_like(self.height_memory)
+            new_valid = torch.zeros_like(self.height_memory_valid)
+
+            nx = self.height_memory.shape[1]
+            ny = self.height_memory.shape[2]
+
+            for env_id in range(self.num_envs):
+                sx = int(cell_shift[env_id, 0].item())
+                sy = int(cell_shift[env_id, 1].item())
+
+                # No movement large enough to shift one grid cell
+                if sx == 0 and sy == 0:
+                    new_memory[env_id] = self.height_memory[env_id]
+                    new_valid[env_id] = self.height_memory_valid[env_id]
+                    continue
+
+                # Terrain moves opposite to robot motion:
+                # if robot moves +x, old terrain points move toward smaller x indices.
+                src_x0 = max(0, sx)
+                src_x1 = min(nx, nx + sx)
+                dst_x0 = max(0, -sx)
+                dst_x1 = min(nx, nx - sx)
+
+                src_y0 = max(0, sy)
+                src_y1 = min(ny, ny + sy)
+                dst_y0 = max(0, -sy)
+                dst_y1 = min(ny, ny - sy)
+
+                if src_x1 <= src_x0 or src_y1 <= src_y0:
+                    continue
+
+                new_memory[
+                    env_id,
+                    dst_x0:dst_x1,
+                    dst_y0:dst_y1,
+                ] = self.height_memory[
+                    env_id,
+                    src_x0:src_x1,
+                    src_y0:src_y1,
+                ]
+
+                new_valid[
+                    env_id,
+                    dst_x0:dst_x1,
+                    dst_y0:dst_y1,
+                ] = self.height_memory_valid[
+                    env_id,
+                    src_x0:src_x1,
+                    src_y0:src_y1,
+                ]
+
+            self.height_memory = new_memory
+            self.height_memory_valid = new_valid
+
+    def _insert_front_scan_into_memory(self, front_scan):
+        cfg = self.cfg.height_memory
+
+        ix0 = self._hm_x_index(cfg.front_x_min)
+        ix1 = ix0 + front_scan.shape[1]
+
+        if front_scan.shape[2] != self.height_memory.shape[2]:
+            raise RuntimeError(
+                f"front_scan y-size {front_scan.shape[2]} does not match "
+                f"height_memory y-size {self.height_memory.shape[2]}"
+            )
+
+        self.height_memory[:, ix0:ix1, :] = front_scan
+        self.height_memory_valid[:, ix0:ix1, :] = True
+
+    def _extract_below_robot_scan(self, map_tensor):
+        cfg = self.cfg.height_memory
+
+        ix0 = self._hm_x_index(cfg.below_x_min)
+        ix1 = self._hm_x_index(cfg.below_x_max) + 1
+
+        return map_tensor[:, ix0:ix1, :]
+    
+    def _update_height_memory(self):
+        """
+        Main rolling-map update.
+
+        Uses:
+            - robot velocity
+            - front scan
+
+        Produces:
+            - self.height_memory
+            - self.estimated_below_scan
+            - self.true_below_scan
+            - self.below_scan_error
+        """
+        # 1. Shift old memory according to robot motion
+        self._shift_height_memory_using_velocity()
+
+        # 2. Get current front scan
+        front_scan = self._get_front_scan_from_privileged_heights()
+        self.current_front_scan = front_scan
+
+        # 3. Insert front scan into memory
+        self._insert_front_scan_into_memory(front_scan)
+
+        # 4. Extract estimated below scan
+        self.estimated_below_scan = self._extract_below_robot_scan(self.height_memory)
+
+        # 5. Extract true below scan for debugging
+        true_map = self._get_true_height_map_2d()
+        self.true_below_scan = self._extract_below_robot_scan(true_map)
+
+        # 6. Valid mask for below scan
+        self.below_scan_valid = self._extract_below_robot_scan(self.height_memory_valid)
+
+        # 7. Error only where memory is valid
+        valid_float = self.below_scan_valid.float()
+        self.below_scan_error = (
+            self.estimated_below_scan - self.true_below_scan
+        ) * valid_float
+
+        # Optional: expose to obs_dict for debugging
+        self.obs_dict["height_memory"] = self.height_memory.detach()
+        self.obs_dict["estimated_below_scan"] = self.estimated_below_scan.detach()
+
+    def _maybe_save_height_memory_debug(self):
+        cfg = self.cfg.height_memory
+
+        print(
+            f"[HM debug called] step={self.global_counter}, "
+            f"debug={cfg.debug}, "
+            f"saved={self.hm_debug_saved}, "
+            f"interval={cfg.debug_save_interval}, "
+            f"frames={len(self.hm_debug_frames)}, "
+            f"max_frames={cfg.debug_max_frames}, "
+            f"cwd={os.getcwd()}",
+            flush=True,
+        )
+
+        if not cfg.debug:
+            return
+
+        if self.hm_debug_saved:
+            return
+
+        if self.global_counter % cfg.debug_save_interval != 0:
+            return
+
+        env_id = min(cfg.debug_env_id, self.num_envs - 1)
+
+        frame = {
+            "step": int(self.global_counter),
+            "front_scan": self.current_front_scan[env_id].detach().cpu(),
+            "height_memory": self.height_memory[env_id].detach().cpu(),
+            "height_memory_valid": self.height_memory_valid[env_id].detach().cpu(),
+            "estimated_below_scan": self.estimated_below_scan[env_id].detach().cpu(),
+            "true_below_scan": self.true_below_scan[env_id].detach().cpu(),
+            "below_scan_error": self.below_scan_error[env_id].detach().cpu(),
+            "base_lin_vel": self.base_lin_vel[env_id].detach().cpu(),
+        }
+
+        self.hm_debug_frames.append(frame)
+
+        print(
+            f"[HM debug appended] frames={len(self.hm_debug_frames)}",
+            flush=True,
+        )
+
+        if len(self.hm_debug_frames) >= cfg.debug_max_frames:
+            save_path = os.path.join(cfg.debug_dir, "height_memory_debug.pt")
+            torch.save(self.hm_debug_frames, save_path)
+            self.hm_debug_saved = True
+            print(f"[height_memory] Saved debug frames to: {save_path}")
+
 
     def compute_observations(self):
-        """ Computes observations
-        """
+        """ Computes observations """
         super().compute_observations()
+
+        if self._height_memory_enabled():
+            self._update_height_memory()
+            self._maybe_save_height_memory_debug()
+
         if self.use_camera:
             if self.global_counter % self.cfg.camera.update_interval == 0:
                 self.get_camera_sensor()
-            elif self.use_world_model:
-                self.visual_mse_loss = torch.tensor(0.0, device=self.device)
-                self.visual_l1_loss = torch.tensor(0.0, device=self.device)
-                self.height_mse_loss = torch.tensor(0.0, device=self.device)
-                self.height_l1_loss = torch.tensor(0.0, device=self.device)
-                self.contrastive_loss = torch.tensor(0.0, device=self.device)
-                self.height_visual_mse_loss = torch.tensor(0.0, device=self.device)
-                self.total_wm_loss = torch.tensor(0.0, device=self.device)
+        elif self.use_world_model:
+            self.visual_mse_loss = torch.tensor(0.0, device=self.device)
+            self.visual_l1_loss = torch.tensor(0.0, device=self.device)
+            self.height_mse_loss = torch.tensor(0.0, device=self.device)
+            self.height_l1_loss = torch.tensor(0.0, device=self.device)
+            self.contrastive_loss = torch.tensor(0.0, device=self.device)
+            self.height_visual_mse_loss = torch.tensor(0.0, device=self.device)
+            self.total_wm_loss = torch.tensor(0.0, device=self.device)
 
     def reset(self):
         super().reset()
@@ -562,6 +856,11 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
     def reset_idx(self, env_ids):
         super().reset_idx(env_ids)
 
+        if self._height_memory_enabled():
+            self.height_memory[env_ids] = 0.0
+            self.height_memory_valid[env_ids] = False
+            self.height_memory_residual_xy[env_ids] = 0.0
+
         if self.use_camera is True and self.use_memory is True:
             self.memory_lstm.reset(self.reset_buf)
 
@@ -582,6 +881,8 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
 
     def _init_buffers(self):
         super()._init_buffers()
+        if self._height_memory_enabled():
+            self._init_height_memory()
 
     def _reset_root_states(self, env_ids):
         if self.cfg.terrain.mesh_type == 'gap_parkour':

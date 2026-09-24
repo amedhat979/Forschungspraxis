@@ -19,7 +19,7 @@ MOVE_CAMERA = True
 args = get_args()
 
 args.task = 'random_dog_stage2'
-args.num_envs = 64
+args.num_envs = 2
 args.headless = False
 cuda = f"cuda:{CUDA_DEVICE_ID}"
 args.rl_device = cuda
