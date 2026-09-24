@@ -1,4 +1,4 @@
-## MGDP: Mastering a Generalized Depth Perception Model for Quadruped Locomotion
+## Forschungspraxis: Perceptive Quadruped Locomotion via Reinforcement Learning
 
 <h3 align="center">
   <a href="https://github.com/arclab-hku/MGDP">Original MGDP Repo</a>
@@ -9,7 +9,8 @@
   </video>
 </div>
 
-## Abstract
-Perception-based Deep Reinforcement Learning (DRL) controllers demonstrate impressive performance on challenging terrains. 
+## Overview
+The original MGDP repo is used as a base for the main robot environment and controllers. Work is being updated in the perception module by integrating work from other authors/articles into it, such as the AME-2 module found [here](https://sites.google.com/leggedrobotics.com/ame-2?pli=1&authuser=0).
 
-## Usage
+## Main Edits
+The main edits in the original repo are found in: legged_gym/legged_gym/envs/random_dog/
