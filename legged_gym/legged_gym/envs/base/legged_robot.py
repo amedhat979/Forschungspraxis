@@ -10,6 +10,7 @@ from legged_gym.envs.base.base_task import BaseTask
 from legged_gym.utils.terrain import Terrain
 from legged_gym.utils.math import quat_apply_yaw, wrap_to_pi, torch_rand_sqrt_float
 from legged_gym.utils.helpers import class_to_dict
+from legged_gym.utils.velocity_dataset import VelocityDatasetLogger
 from .legged_robot_config import LeggedRobotCfg
 
 import copy
@@ -64,6 +65,11 @@ class LeggedRobot(BaseTask):
             self.set_camera(self.cfg.viewer.pos, self.cfg.viewer.lookat)
         self._init_buffers()
         self._prepare_reward_function()
+        self.velocity_dataset_logger = None
+        if self.cfg.velocity_dataset.enabled:
+            self.velocity_dataset_logger = VelocityDatasetLogger(
+                self, self.cfg.velocity_dataset
+            )
         self.init_done = True
         self.randomize_action_latency = self.cfg.domain_rand.randomize_action_latency
         self.latency_range = [int((self.cfg.domain_rand.latency_range[0] + 1e-8) / self.sim_params.dt),
@@ -80,6 +86,10 @@ class LeggedRobot(BaseTask):
         Args:
             actions (torch.Tensor): Tensor of shape (num_envs, num_actions_per_env)
         """
+        # Commands are mutated in the post-physics callback. Preserve the values
+        # seen by the policy and governing the interval that is about to run.
+        self.control_interval_commands = self.commands.detach().clone()
+        self.policy_actions_raw = actions.detach().to(self.device)
         clip_actions = self.cfg.normalization.clip_actions
         self.actions = torch.clip(actions, -clip_actions, clip_actions).to(self.device)
 
@@ -89,6 +99,7 @@ class LeggedRobot(BaseTask):
             action_latency = random.randint(self.latency_range[0], self.latency_range[1])
         else:
             action_latency = None
+        self.action_latency_steps = action_latency if action_latency is not None else 0
 
         for i in range(self.cfg.control.decimation):
             if self.randomize_action_latency and i < action_latency:
@@ -111,6 +122,17 @@ class LeggedRobot(BaseTask):
         self.obs_dict['obs'] = self.obs_buf
         self.obs_dict['privileged_info'] = self.privileged_obs_buf
         return self.obs_dict, self.rew_buf, self.reset_buf, self.extras
+
+    def reset(self):
+        """Reset without treating BaseTask's bootstrap zero-action step as policy data."""
+        logger = self.velocity_dataset_logger
+        if logger is not None:
+            logger.paused = True
+        try:
+            return super().reset()
+        finally:
+            if logger is not None:
+                logger.paused = False
 
     def post_physics_step(self):
         """ check terminations, compute observations and rewards
@@ -145,6 +167,15 @@ class LeggedRobot(BaseTask):
 
         # compute observations, rewards, resets, ...
         self.check_termination()
+
+        paired_evaluator = getattr(self, "paired_height_memory_evaluator", None)
+        if paired_evaluator is not None:
+            paired_evaluator.on_post_physics_pre_reset()
+
+        # This is the only point where refreshed post-physics state, the action
+        # that produced it, and terminal flags coexist before reset mutates state.
+        if self.velocity_dataset_logger is not None:
+            self.velocity_dataset_logger.record()
 
         self.compute_reward()
         env_ids = self.reset_buf.nonzero(as_tuple=False).flatten()
@@ -195,6 +226,7 @@ class LeggedRobot(BaseTask):
         self._reset_dofs(env_ids)
         self._reset_root_states(env_ids)
         self._resample_commands(env_ids)
+        self._apply_velocity_dataset_command_options(env_ids)
 
         # reset buffers
         self.actions[env_ids] = 0.
@@ -208,6 +240,8 @@ class LeggedRobot(BaseTask):
         self.feet_air_time[env_ids] = 0.
         self.episode_length_buf[env_ids] = 0
         self.reset_buf[env_ids] = 1
+        if self.velocity_dataset_logger is not None:
+            self.velocity_dataset_logger.on_reset(env_ids)
         # fill extras
         self.extras["episode"] = {}
         for key in self.episode_sums.keys():
@@ -379,6 +413,7 @@ class LeggedRobot(BaseTask):
         """
         self.env_ids = (self.episode_length_buf % int(self.cfg.commands.resampling_time / self.dt)==0).nonzero(as_tuple=False).flatten()
         self._resample_commands(self.env_ids)
+        self._apply_velocity_dataset_command_options(self.env_ids)
         if self.cfg.commands.heading_command:
             forward = quat_apply(self.base_quat, self.forward_vec)
             heading = torch.atan2(forward[:, 1], forward[:, 0])
@@ -417,6 +452,29 @@ class LeggedRobot(BaseTask):
         # set small commands to zero
         if self.cfg.commands.zero_command:
             self.commands[env_ids, :2] *= (torch.norm(self.commands[env_ids, :2], dim=1) > 0.2).unsqueeze(1)
+
+    def _apply_velocity_dataset_command_options(self, env_ids):
+        """Optionally turn newly sampled commands into full stops for collection."""
+        dataset_cfg = self.cfg.velocity_dataset
+        stop_probability = (
+            float(dataset_cfg.stop_probability) if dataset_cfg.enabled else 0.0
+        )
+        stop_probability = max(
+            stop_probability,
+            float(getattr(self, "paired_height_eval_stop_probability", 0.0)),
+        )
+        if stop_probability <= 0.0 or env_ids.numel() == 0:
+            return
+
+        stop_mask = torch.rand(len(env_ids), device=self.device) < stop_probability
+        stop_ids = env_ids[stop_mask]
+        if stop_ids.numel() == 0:
+            return
+
+        self.commands[stop_ids, :3] = 0.0
+        if self.cfg.commands.heading_command:
+            forward = quat_apply(self.base_quat[stop_ids], self.forward_vec[stop_ids])
+            self.commands[stop_ids, 3] = torch.atan2(forward[:, 1], forward[:, 0])
 
     def _compute_torques(self, actions):
         """Compute torques from actions.
@@ -604,10 +662,13 @@ class LeggedRobot(BaseTask):
         self.torques = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
 
         self.actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.policy_actions_raw = torch.zeros_like(self.actions)
+        self.action_latency_steps = 0
         self.last_actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device,  requires_grad=False)
         self.last_dof_vel = torch.zeros_like(self.dof_vel)
 
         self.commands = torch.zeros(self.num_envs, self.cfg.commands.num_commands, dtype=torch.float, device=self.device, requires_grad=False) # x vel, y vel, yaw vel, heading
+        self.control_interval_commands = torch.zeros_like(self.commands)
         self.commands_scale = torch.tensor([self.obs_scales.lin_vel, self.obs_scales.lin_vel, self.obs_scales.ang_vel], device=self.device, requires_grad=False,) # TODO change this
         self.feet_air_time = torch.zeros(self.num_envs, self.feet_indices.shape[0], dtype=torch.float, device=self.device, requires_grad=False)
         self.last_contacts = torch.zeros(self.num_envs, len(self.feet_indices), dtype=torch.bool, device=self.device, requires_grad=False)

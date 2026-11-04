@@ -350,6 +350,7 @@ class Legged_terrains(LeggedRobot):
         """
         self.env_ids = (self.episode_length_buf % int(self.cfg.commands.resampling_time / self.dt)==0).nonzero(as_tuple=False).flatten()
         self._resample_commands(self.env_ids)
+        self._apply_velocity_dataset_command_options(self.env_ids)
         if self.cfg.commands.heading_command:
             forward = quat_apply(self.base_quat, self.forward_vec)
             heading = torch.atan2(forward[:, 1], forward[:, 0])
@@ -940,5 +941,4 @@ class Legged_terrains(LeggedRobot):
         self.commands[:, 1] = vy
         self.commands[:, 2] = vang
         # self.commands[:, 3] = heading
-
 

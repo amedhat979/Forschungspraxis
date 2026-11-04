@@ -109,6 +109,30 @@ def update_cfg_from_args(env_cfg, cfg_train, args):
                 if getattr(env_cfg.camera, 'world_model', False):
                     env_cfg.camera.load_world_model_policy = True
                     env_cfg.camera.load_world_model_policy_file = args.resume_name
+        if getattr(env_cfg, 'velocity_dataset', None) is not None:
+            dataset_cfg = env_cfg.velocity_dataset
+            dataset_cfg.task = args.task
+            if getattr(args, 'velocity_dataset', False):
+                dataset_cfg.enabled = True
+            if getattr(args, 'velocity_dataset_dir', None) is not None:
+                dataset_cfg.output_dir = args.velocity_dataset_dir
+            if getattr(args, 'velocity_dataset_env_ids', None) is not None:
+                text = args.velocity_dataset_env_ids.strip()
+                dataset_cfg.env_ids = (
+                    [int(item.strip()) for item in text.split(',') if item.strip()]
+                    if text else []
+                )
+            if getattr(args, 'velocity_dataset_duration', None) is not None:
+                dataset_cfg.duration_s = args.velocity_dataset_duration
+            if getattr(args, 'velocity_dataset_max_samples', None) is not None:
+                dataset_cfg.max_samples = args.velocity_dataset_max_samples
+            if getattr(args, 'velocity_dataset_chunk_size', None) is not None:
+                dataset_cfg.chunk_size = args.velocity_dataset_chunk_size
+            if getattr(args, 'velocity_dataset_command_resampling_time', None) is not None:
+                dataset_cfg.command_resampling_time_s = args.velocity_dataset_command_resampling_time
+                env_cfg.commands.resampling_time = args.velocity_dataset_command_resampling_time
+            if getattr(args, 'velocity_dataset_stop_probability', None) is not None:
+                dataset_cfg.stop_probability = args.velocity_dataset_stop_probability
     if cfg_train is not None:
         if args.seed is not None:
             cfg_train.seed = args.seed
@@ -201,6 +225,38 @@ def get_args():
         # export policy for usage in C++
         {"name": "--export_policy", "action": "store_true", "default": False,
          "help": "whether or not convert the network to jit(C++)."},
+        {"name": "--velocity_dataset", "action": "store_true", "default": False,
+         "help": "Enable synchronized velocity-estimator dataset collection."},
+        {"name": "--velocity_dataset_dir", "type": str, "default": None,
+         "help": "New output directory for chunked velocity dataset files."},
+        {"name": "--velocity_dataset_env_ids", "type": str, "default": None,
+         "help": "Comma-separated environment IDs to record; empty records all envs."},
+        {"name": "--velocity_dataset_duration", "type": float, "default": None,
+         "help": "Maximum collection duration in policy/control seconds."},
+        {"name": "--velocity_dataset_max_samples", "type": int, "default": None,
+         "help": "Maximum total rows across selected environments."},
+        {"name": "--velocity_dataset_chunk_size", "type": int, "default": None,
+         "help": "Rows buffered before each compressed NPZ chunk write."},
+        {"name": "--velocity_dataset_command_resampling_time", "type": float, "default": None,
+         "help": "Optional dataset-only command resampling interval in simulation seconds."},
+        {"name": "--velocity_dataset_stop_probability", "type": float, "default": None,
+         "help": "Optional probability [0,1] that each newly resampled command is a full stop."},
+        {"name": "--paired_height_eval", "action": "store_true", "default": False,
+         "help": "Enable opt-in paired reference/estimator rolling-height evaluation."},
+        {"name": "--paired_height_eval_dir", "type": str, "default": None,
+         "help": "Fresh output directory for paired height-memory evaluation."},
+        {"name": "--paired_height_eval_checkpoint", "type": str, "default": None,
+         "help": "Frozen standalone velocity-estimator checkpoint."},
+        {"name": "--paired_height_eval_duration", "type": float, "default": None,
+         "help": "Paired evaluation duration in control simulation seconds."},
+        {"name": "--paired_height_eval_source", "type": str, "default": "estimator",
+         "help": "Comparison-map velocity source: estimator or identity."},
+        {"name": "--paired_height_eval_identity_tolerance", "type": float, "default": 1e-6,
+         "help": "Numerical tolerance for simulator/simulator map identity mode."},
+        {"name": "--paired_height_eval_command_resampling_time", "type": float, "default": 2.0,
+         "help": "Existing command-resampling interval used during paired evaluation."},
+        {"name": "--paired_height_eval_stop_probability", "type": float, "default": 0.2,
+         "help": "Probability of a translation-stop command at paired-evaluation resampling."},
     ]
     # parse arguments
     args = gymutil.parse_arguments(
@@ -255,5 +311,3 @@ class PolicyExporterLSTM(torch.nn.Module):
         self.to('cpu')
         traced_script_module = torch.jit.script(self)
         traced_script_module.save(path)
-
-

@@ -1,6 +1,19 @@
 from .base_config import BaseConfig
 
 class LeggedRobotCfg(BaseConfig):
+    class velocity_dataset:
+        # Optional synchronized supervised velocity-estimation dataset logging.
+        # CLI overrides are defined in legged_gym.utils.helpers.get_args().
+        enabled = False
+        output_dir = "velocity_dataset"
+        env_ids = []  # empty means every vectorized environment
+        duration_s = 0.0
+        max_samples = 0
+        chunk_size = 8192
+        command_resampling_time_s = 0.0  # 0 preserves the task command interval
+        stop_probability = 0.0  # probability applied only when commands resample
+        task = None
+
     class env:
         num_envs = 4096
         num_observations = 235
@@ -401,4 +414,3 @@ class LeggedRobotCfgPPO(BaseConfig):
         Hist_info_dim = None
         encoder_sub_type = None
         decoder_name = None
-

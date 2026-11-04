@@ -1124,7 +1124,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
 
             return front_scan
     
-    def _shift_height_memory_using_velocity(self):
+    def _shift_height_memory_using_velocity(self, velocity_xy=None):
         """
         Shift + rotate local terrain memory according to robot motion.
 
@@ -1143,8 +1143,10 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
         ny = self.height_memory.shape[2]
 
         # Robot-frame displacement during this timestep
-        dx = self.base_lin_vel[:, 0] * self.dt
-        dy = self.base_lin_vel[:, 1] * self.dt
+        if velocity_xy is None:
+            velocity_xy = self.base_lin_vel[:, :2]
+        dx = velocity_xy[:, 0] * self.dt
+        dy = velocity_xy[:, 1] * self.dt
 
         # Yaw rotation during this timestep
         if getattr(cfg, "use_yaw", False):
@@ -1384,7 +1386,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
 
     #     self.obs_dict["height_memory"] = self.height_memory.detach()
     #     self.obs_dict["estimated_below_scan"] = self.estimated_below_scan.detach()
-    def _update_height_memory(self): #main version
+    def _update_height_memory(self, velocity_xy=None, emit_debug=True): #main version
         """
         Main rolling-map update.
 
@@ -1402,7 +1404,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
         delta_root_z = current_root_z - self.height_memory_last_root_z
 
         # 1. Shift old memory according to horizontal/yaw robot motion
-        self._shift_height_memory_using_velocity()
+        self._shift_height_memory_using_velocity(velocity_xy=velocity_xy)
 
         # 2. Re-reference historical clearance to the current root height
         historical_valid = self.height_memory_confidence > 1e-6
@@ -1447,7 +1449,9 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
 
         self.height_memory_last_root_z = current_root_z.clone()
 
-        if self.global_counter % 100 == 0 or self.metric_depth_update_counter % 100 == 0:
+        if emit_debug and (
+            self.global_counter % 100 == 0 or self.metric_depth_update_counter % 100 == 0
+        ):
             valid = self.estimated_below_valid[0]
             valid_count = int(valid.sum().item())
             valid_confidence = self.estimated_below_confidence[0][valid]
@@ -1484,7 +1488,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
         #     rmse = torch.sqrt(torch.mean(self.below_scan_error ** 2))
         #     print(f"[HM error] step={self.global_counter}, MAE={mae.item():.4f}, RMSE={rmse.item():.4f}", flush=True)
 
-        if self.global_counter % 100 == 0:
+        if emit_debug and self.global_counter % 100 == 0:
             print(
                 f"[HM motion] step={self.global_counter}, "
                 f"vx={self.base_lin_vel[0, 0].item():.4f}, "
@@ -1493,7 +1497,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
                 flush=True,
             )
 
-        if self.global_counter % 100 == 0:
+        if emit_debug and self.global_counter % 100 == 0:
             print(
                 f"[HM command] step={self.global_counter}, "
                 f"cmd_x={self.commands[0, 0].item():.4f}, "
@@ -1502,7 +1506,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
                 flush=True,
             )    
 
-        if self.global_counter % 100 == 0:
+        if emit_debug and self.global_counter % 100 == 0:
             print(
                 f"[HM motion] step={self.global_counter}, "
                 f"vx={self.base_lin_vel[0, 0].item():.4f}, "
@@ -1511,7 +1515,7 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
                 flush=True,
             )
 
-        if self.global_counter == 100:
+        if emit_debug and self.global_counter == 100:
             print("========== HEIGHT MEMORY DEBUG ==========", flush=True)
             print("step:", self.global_counter, flush=True)
             print("self.heights shape:", self.heights.shape, flush=True)
@@ -1525,6 +1529,9 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
     def _maybe_save_height_memory_debug(self):
         cfg = self.cfg.height_memory
 
+        if not cfg.debug:
+            return
+
         print(
             f"[HM debug called] step={self.global_counter}, "
             f"debug={cfg.debug}, "
@@ -1535,9 +1542,6 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
             f"cwd={os.getcwd()}",
             flush=True,
         )
-
-        if not cfg.debug:
-            return
 
         if self.hm_debug_saved:
             return
@@ -1585,6 +1589,9 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
 
         if self._height_memory_enabled():
             self._update_height_memory()
+            paired_evaluator = getattr(self, "paired_height_memory_evaluator", None)
+            if paired_evaluator is not None:
+                paired_evaluator.after_reference_update()
             self._maybe_save_height_memory_debug()
 
         if not self.use_camera and self.use_world_model:
@@ -1622,6 +1629,9 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
             self.height_memory_last_root_z[env_ids] = self.root_states[env_ids, 2]
             self.height_memory_valid[env_ids] = False
             self.height_memory_residual_xy[env_ids] = 0.0
+            paired_evaluator = getattr(self, "paired_height_memory_evaluator", None)
+            if paired_evaluator is not None:
+                paired_evaluator.on_reset(env_ids)
 
         if self.use_camera is True and self.use_memory is True:
             self.memory_lstm.reset(self.reset_buf)

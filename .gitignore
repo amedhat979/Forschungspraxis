@@ -134,3 +134,5 @@ cython_debug/
 
 __pycache__/
 outputs
+legged_gym/datasets/
+legged_gym/experiments/
