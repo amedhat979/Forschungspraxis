@@ -94,6 +94,7 @@ def evaluate(args):
         seed=args.seed,
         settings=settings,
         identity_tolerance=args.paired_height_eval_identity_tolerance,
+        mechanism_trace_env_id=args.paired_height_eval_trace_env_id,
     )
     env.paired_height_memory_evaluator = evaluator
 

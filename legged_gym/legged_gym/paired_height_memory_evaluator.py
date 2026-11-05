@@ -28,6 +28,132 @@ def _write_json(path, value):
     os.replace(temporary, path)
 
 
+class PairedHeightMechanismTrace:
+    """Capture both branches around warp/fusion for one selected environment."""
+
+    def __init__(self, evaluator, env_id):
+        self.evaluator = evaluator
+        self.env = evaluator.env
+        self.env_id = int(env_id)
+        if not 0 <= self.env_id < self.env.num_envs:
+            raise ValueError(
+                f"Mechanism trace env ID {env_id} is outside [0, {self.env.num_envs})"
+            )
+        cfg = self.env.cfg.height_memory
+        self.front_start = self.env._hm_x_index(cfg.front_x_min)
+        self.branch = "reference"
+        self.pending = {}
+        self.records = defaultdict(list)
+
+    def set_branch(self, branch):
+        if branch not in ("reference", "estimator"):
+            raise ValueError(branch)
+        self.branch = branch
+
+    def on_reset(self, env_ids):
+        # Branch map clearing is owned by PairedHeightMemoryEvaluator.on_reset.
+        # Episode metadata is likewise taken from the evaluator at finish_frame.
+        return None
+
+    def before_update(self):
+        if self.branch in self.pending:
+            raise RuntimeError(f"Unfinished mechanism trace for {self.branch}")
+        index = self.env_id
+        current = self.evaluator.current
+        if current is None:
+            raise RuntimeError("Mechanism trace update has no synchronized evaluator state")
+        velocity = (
+            current["simulator_velocity"]
+            if self.branch == "reference"
+            else current["map_velocity"]
+        )
+        self.pending[self.branch] = {
+            "pre_confidence": self.env.height_memory_confidence[index].detach().clone(),
+            "pre_height": self.env.height_memory[index].detach().clone(),
+            "applied_velocity_xy": velocity[index].detach().clone(),
+            "applied_translation_xy": (velocity[index] * self.env.dt).detach().clone(),
+            "applied_yaw_update": (
+                self.env.base_ang_vel[index, 2] * self.env.dt
+            ).detach().clone(),
+            "delta_root_z": (
+                self.env.root_states[index, 2]
+                - self.env.height_memory_last_root_z[index]
+            ).detach().clone(),
+        }
+
+    def after_shift(self):
+        item = self.pending.get(self.branch)
+        if item is None:
+            raise RuntimeError(f"Mechanism trace shift without pre-state for {self.branch}")
+        index = self.env_id
+        item["shifted_confidence"] = (
+            self.env.height_memory_confidence[index].detach().clone()
+        )
+        item["shifted_height"] = self.env.height_memory[index].detach().clone()
+
+    def after_fusion(self):
+        item = self.pending.get(self.branch)
+        if item is None or "shifted_confidence" not in item:
+            raise RuntimeError(f"Mechanism trace fusion without shifted state for {self.branch}")
+        index = self.env_id
+        item["post_confidence"] = self.env.height_memory_confidence[index].detach().clone()
+        item["post_height"] = self.env.height_memory[index].detach().clone()
+
+    @staticmethod
+    def _numpy(value):
+        return value.detach().cpu().numpy()
+
+    def finish_frame(self):
+        if set(self.pending) != {"reference", "estimator"}:
+            raise RuntimeError(
+                f"Incomplete mechanism trace branches: {sorted(self.pending)}"
+            )
+        evaluator = self.evaluator
+        current = evaluator.current
+        index = self.env_id
+        scalar = {
+            "env_id": index,
+            "episode_id": int(evaluator.episode_id[index]),
+            "episode_step": int(evaluator.episode_step[index]),
+            "simulation_step": int(current["simulation_step"]),
+            "simulation_time_s": float(current["simulation_time"]),
+            "reset": bool(current["reset"][index].item()),
+            "truncated": bool(current["truncated"][index].item()),
+            "terminated": bool(current["terminated"][index].item()),
+            "camera_fused": bool(self.env.camera_front_updated_this_step),
+        }
+        for name, value in scalar.items():
+            self.records[name].append(value)
+        if scalar["camera_fused"]:
+            front_height = self.env.camera_front_height_raw[index]
+            front_valid = self.env.camera_front_height_valid[index]
+        else:
+            front_height = self.env.height_memory.new_zeros(
+                (self.env.camera_front_height_raw.shape[1], self.env.hm_ny)
+            )
+            front_valid = self.env.height_memory_valid.new_zeros(front_height.shape)
+        self.records["front_height"].append(self._numpy(front_height))
+        self.records["front_valid"].append(self._numpy(front_valid))
+        self.records["yaw_rate"].append(
+            self._numpy(current["yaw_rate"][index])
+        )
+        self.records["estimator_input"].append(
+            self._numpy(current["features"][index])
+        )
+        for branch, item in self.pending.items():
+            for name, value in item.items():
+                self.records[f"{branch}_{name}"].append(self._numpy(value))
+        self.pending = {}
+        self.branch = "reference"
+
+    def save(self, path):
+        if self.pending:
+            raise RuntimeError("Mechanism trace closed with an incomplete frame")
+        data = {name: np.asarray(values) for name, values in self.records.items()}
+        np.savez_compressed(path, **data)
+        return data
+
+
 class PairedHeightMemoryEvaluator:
     """Own an independent comparison map while leaving the reference map active."""
 
@@ -59,6 +185,7 @@ class PairedHeightMemoryEvaluator:
         seed,
         settings,
         identity_tolerance=1e-6,
+        mechanism_trace_env_id=None,
     ):
         if velocity_source not in ("identity", "estimator"):
             raise ValueError("velocity_source must be 'identity' or 'estimator'")
@@ -104,6 +231,15 @@ class PairedHeightMemoryEvaluator:
         self.identity_reset_frames = 0
         self.max_full_map_abs_difference = 0.0
         self.closed = False
+        self.mechanism_trace = (
+            PairedHeightMechanismTrace(self, mechanism_trace_env_id)
+            if mechanism_trace_env_id is not None
+            else None
+        )
+        if self.mechanism_trace is not None:
+            if getattr(env, "reference_height_memory_diagnostic", None) is not None:
+                raise RuntimeError("A reference height diagnostic is already attached")
+            env.reference_height_memory_diagnostic = self.mechanism_trace
 
         cfg = env.cfg.height_memory
         below_end = env._hm_x_index(cfg.below_x_max) + 1
@@ -140,6 +276,21 @@ class PairedHeightMemoryEvaluator:
             ),
             "below_crop_shape": [6, 11],
             "below_crop_is_entirely_carried_history": self.below_is_entirely_carried,
+            "mechanism_trace_env_id": mechanism_trace_env_id,
+            "height_memory_geometry": {
+                "shape": [int(env.hm_nx), int(env.hm_ny)],
+                "x_m": [float(cfg.x_min), float(cfg.x_max)],
+                "y_m": [float(cfg.y_min), float(cfg.y_max)],
+                "resolution_m": float(cfg.resolution),
+                "front_start_row": int(front_start),
+                "below_rows": [0, int(below_end)],
+                "use_yaw": bool(cfg.use_yaw),
+                "warp": "bilinear grid_sample, zero padding, align_corners=True",
+            },
+            "confidence_threshold_role": (
+                "analysis/output classification only: continuous confidence is warped and fused; "
+                "the thresholded below-valid mask does not feed recurrent map state or policy observations"
+            ),
         }
         _write_json(self.output_dir / "configuration.json", self.configuration)
 
@@ -164,6 +315,7 @@ class PairedHeightMemoryEvaluator:
             prediction, self.hidden = self.model.step(features, self.hidden)
         simulator_velocity = self.env.base_lin_vel[:, :2].detach().clone()
         self.current = {
+            "features": features.detach().clone(),
             "prediction": prediction.detach().clone(),
             "simulator_velocity": simulator_velocity,
             "map_velocity": (
@@ -191,7 +343,10 @@ class PairedHeightMemoryEvaluator:
         self.state["height_memory_residual_xy"][env_ids] = 0.0
         if self.hidden is not None:
             with torch.inference_mode():
-                self.hidden[:, env_ids, :].zero_()
+                # Advanced indexing returns a temporary tensor, so calling
+                # zero_() on ``self.hidden[:, env_ids, :]`` does not clear the
+                # stored recurrent state.  Indexed assignment does.
+                self.hidden[:, env_ids, :] = 0.0
 
     def _run_comparison_branch(self):
         reference_state = {name: getattr(self.env, name) for name in self._STATE_NAMES}
@@ -199,6 +354,8 @@ class PairedHeightMemoryEvaluator:
             name: getattr(self.env, name) for name in self._OUTPUT_NAMES if hasattr(self.env, name)
         }
         try:
+            if self.mechanism_trace is not None:
+                self.mechanism_trace.set_branch("estimator")
             for name in self._STATE_NAMES:
                 setattr(self.env, name, self.state[name])
             self.env._update_height_memory(
@@ -215,6 +372,8 @@ class PairedHeightMemoryEvaluator:
                 setattr(self.env, name, value)
             for name, value in reference_outputs.items():
                 setattr(self.env, name, value)
+            if self.mechanism_trace is not None:
+                self.mechanism_trace.set_branch("reference")
         return comparison_outputs
 
     @staticmethod
@@ -225,6 +384,7 @@ class PairedHeightMemoryEvaluator:
         if self.current is None:
             raise RuntimeError("Reference map updated without synchronized velocity inference")
         reference_height = self.env.estimated_below_height.detach().clone()
+        reference_confidence = self.env.estimated_below_confidence.detach().clone()
         reference_valid = self.env.estimated_below_valid.detach().clone()
         true_height = self.env.true_below_height.detach().clone()
         reference_full_height = self.env.height_memory.detach().clone()
@@ -232,6 +392,8 @@ class PairedHeightMemoryEvaluator:
         reference_full_valid = self.env.height_memory_valid.detach().clone()
 
         comparison = self._run_comparison_branch()
+        if self.mechanism_trace is not None:
+            self.mechanism_trace.finish_frame()
         estimator_height = comparison["estimated_below_height"]
         estimator_valid = comparison["estimated_below_valid"]
         estimator_confidence = comparison["estimated_below_confidence"]
@@ -304,6 +466,9 @@ class PairedHeightMemoryEvaluator:
         self.records["reference_below_height"].append(self._numpy(reference_height).astype(np.float32))
         self.records["estimator_below_height"].append(self._numpy(estimator_height).astype(np.float32))
         self.records["true_below_height"].append(self._numpy(true_height).astype(np.float32))
+        self.records["reference_below_confidence"].append(
+            self._numpy(reference_confidence).astype(np.float32)
+        )
         self.records["reference_below_valid"].append(self._numpy(reference_valid).astype(bool))
         self.records["estimator_below_valid"].append(self._numpy(estimator_valid).astype(bool))
         self.records["estimator_below_confidence"].append(
@@ -601,6 +766,8 @@ class PairedHeightMemoryEvaluator:
             raise RuntimeError("Evaluation closed with an unrecorded control step")
         data = {name: np.concatenate(values, axis=0) for name, values in self.records.items()}
         np.savez_compressed(self.output_dir / "rollout.npz", **data)
+        if self.mechanism_trace is not None:
+            self.mechanism_trace.save(self.output_dir / "mechanism_trace.npz")
         summary = self._summary(data)
         _write_json(self.output_dir / "metrics.json", summary)
         self._plots(data, summary)

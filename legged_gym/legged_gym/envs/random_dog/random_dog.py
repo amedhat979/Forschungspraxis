@@ -1403,8 +1403,16 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
         current_root_z = self.root_states[:, 2]
         delta_root_z = current_root_z - self.height_memory_last_root_z
 
+        height_memory_diagnostic = getattr(
+            self, "reference_height_memory_diagnostic", None
+        )
+        if height_memory_diagnostic is not None:
+            height_memory_diagnostic.before_update()
+
         # 1. Shift old memory according to horizontal/yaw robot motion
         self._shift_height_memory_using_velocity(velocity_xy=velocity_xy)
+        if height_memory_diagnostic is not None:
+            height_memory_diagnostic.after_shift()
 
         # 2. Re-reference historical clearance to the current root height
         historical_valid = self.height_memory_confidence > 1e-6
@@ -1420,6 +1428,8 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
                 self.camera_front_height_raw,
                 self.camera_front_height_valid,
             )
+        if height_memory_diagnostic is not None:
+            height_memory_diagnostic.after_fusion()
 
         # 4. Extract estimated below scan
         self.estimated_below_height = self.height_memory[:, 0:6, :]
@@ -1632,6 +1642,11 @@ class Randomdog(CameraMixin, Legged_terrains, Legged_camera, Legged_rewards, Leg
             paired_evaluator = getattr(self, "paired_height_memory_evaluator", None)
             if paired_evaluator is not None:
                 paired_evaluator.on_reset(env_ids)
+            height_memory_diagnostic = getattr(
+                self, "reference_height_memory_diagnostic", None
+            )
+            if height_memory_diagnostic is not None:
+                height_memory_diagnostic.on_reset(env_ids)
 
         if self.use_camera is True and self.use_memory is True:
             self.memory_lstm.reset(self.reset_buf)

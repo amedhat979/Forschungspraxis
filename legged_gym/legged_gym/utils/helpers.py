@@ -257,6 +257,14 @@ def get_args():
          "help": "Existing command-resampling interval used during paired evaluation."},
         {"name": "--paired_height_eval_stop_probability", "type": float, "default": 0.2,
          "help": "Probability of a translation-stop command at paired-evaluation resampling."},
+        {"name": "--paired_height_eval_trace_env_id", "type": int, "default": None,
+         "help": "Optional environment ID for full paired pre/warp/fusion mechanism tracing."},
+        {"name": "--height_memory_diagnostic_dir", "type": str, "default": None,
+         "help": "Fresh output directory for the simulator-velocity height-memory diagnostic."},
+        {"name": "--height_memory_diagnostic_duration", "type": float, "default": None,
+         "help": "Forward diagnostic duration in control simulation seconds."},
+        {"name": "--height_memory_diagnostic_env_id", "type": int, "default": 0,
+         "help": "Environment ID whose front grid and reference memory are captured."},
     ]
     # parse arguments
     args = gymutil.parse_arguments(
